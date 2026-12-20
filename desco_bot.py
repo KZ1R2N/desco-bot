@@ -2,11 +2,13 @@ import asyncio
 import json
 import os
 import threading
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
+import requests
 from desco import DescoPrepaid
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -26,6 +28,7 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 LOW_BALANCE_LIMIT = 30.0
 DB_FILE = Path("users_db.json")
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
+DESCO_BASE = "https://prepaid.desco.org.bd/api"
 
 ASK_USER, ASK_PASS = range(2)
 
@@ -66,6 +69,38 @@ def menu_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def fetch_daily_usage(username: str, password: str, acc_id, date_from: str, date_to: str) -> list:
+    """Call DESCO's /accounts/{acc_id}/usage/daily endpoint directly."""
+    s = requests.Session()
+    s.get(f"{DESCO_BASE}/auth/csrf", timeout=15)
+    xsrf = s.cookies.get("XSRF-TOKEN")
+    headers = {"X-XSRF-TOKEN": unquote(xsrf)} if xsrf else {}
+
+    login_resp = s.post(
+        f"{DESCO_BASE}/auth/login",
+        json={"username": username, "password": password},
+        headers=headers,
+        timeout=15,
+    )
+    login_resp.raise_for_status()
+
+    resp = s.get(
+        f"{DESCO_BASE}/accounts/{acc_id}/usage/daily",
+        params={"dateFrom": date_from, "dateTo": date_to},
+        headers={"Accept": "application/json"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+
+    if isinstance(payload, list):
+        return payload
+    for key in ("items", "data", "dailyUsage", "usage", "records", "content"):
+        if isinstance(payload, dict) and isinstance(payload.get(key), list):
+            return payload[key]
+    return []
+
+
 def fetch_desco(username: str, password: str, action: str):
     client = DescoPrepaid(username, password)
     accounts = client.get_accounts()
@@ -81,19 +116,11 @@ def fetch_desco(username: str, password: str, action: str):
         return client.get_monthly_consumption(acc_id, year=datetime.now(DHAKA_TZ).year)
     if action == "meter":
         return client.get_customer_info(acc_id)
-
-
-def record_snapshot(chat_id: str, balance: float, month_tk: float, reading_time: str) -> None:
-    db = load_db()
-    if chat_id not in db:
-        return
-    day = str(reading_time)[:10] if reading_time != "N/A" else datetime.now(DHAKA_TZ).strftime("%Y-%m-%d")
-    db[chat_id].setdefault("history", {})[day] = {
-        "balance": float(balance),
-        "month_tk": float(month_tk),
-        "recorded_at": str(reading_time),
-    }
-    save_db(db)
+    if action == "daily":
+        now = datetime.now(DHAKA_TZ)
+        date_from = now.strftime("%Y-%m-01")
+        date_to = now.strftime("%Y-%m-%d")
+        return fetch_daily_usage(username, password, acc_id, date_from, date_to)
 
 
 # --- Login Flow ---
@@ -142,11 +169,7 @@ async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return ConversationHandler.END
 
     db = load_db()
-    db[chat_id] = {
-        "username": username,
-        "password": password,
-        "history": {},
-    }
+    db[chat_id] = {"username": username, "password": password}
     save_db(db)
 
     await status_msg.edit_text(
@@ -193,7 +216,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             reading_time = str(get_val(b, "readingTime", "balanceSnapshotAt"))
             meter_no = get_val(b, "meterNo", "meter_no")
 
-            record_snapshot(chat_id, bal, month_tk, reading_time)
             status = "⚠️ LOW BALANCE" if bal < LOW_BALANCE_LIMIT else "✅ OK"
             text = (
                 f"💰 Balance: {bal:.2f} Tk ({status})\n"
@@ -225,24 +247,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             text = "\n".join(lines) if len(lines) > 1 else "No monthly usage data available."
 
         elif action == "daily":
-            history = user.get("history", {})
-            days = sorted(history.keys())
-            if len(days) < 2:
-                text = (
-                    "📊 Not enough daily snapshots yet.\n"
-                    "Tap Balance once a day (or wait for the 6:00 AM report) and daily usage will appear starting tomorrow."
-                )
-            else:
-                lines = ["📊 Recent Daily Usage:"]
-                for prev_day, curr_day in zip(days[-8:-1], days[-7:]):
-                    prev_m = history[prev_day].get("month_tk")
-                    curr_m = history[curr_day].get("month_tk")
-                    if prev_m is not None and curr_m is not None and prev_day[:7] == curr_day[:7]:
-                        used = max(0.0, float(curr_m) - float(prev_m))
-                    else:
-                        used = max(0.0, float(history[prev_day]["balance"]) - float(history[curr_day]["balance"]))
-                    lines.append(f"• {curr_day}: {used:.2f} Tk used (Bal: {history[curr_day]['balance']:.2f} Tk)")
-                text = "\n".join(lines)
+            rows = await asyncio.to_thread(fetch_desco, user["username"], user["password"], "daily")
+            month_label = datetime.now(DHAKA_TZ).strftime("%B %Y")
+            lines = [f"📊 Daily Usage ({month_label}):"]
+            for r in rows:
+                dt = str(get_val(r, "date", "usageDate", "readingDate", "day"))[:10]
+                tk = get_val(r, "consumedTaka", "consumed_taka", "taka", "cost", "amount")
+                unit = get_val(r, "consumedUnit", "consumed_unit", "unit", "kwh", "energy")
+                lines.append(f"• {dt}: {tk} Tk | {unit} kWh")
+            text = "\n".join(lines) if len(lines) > 1 else f"No daily usage data found for {month_label}."
 
         elif action == "meter":
             info = await asyncio.to_thread(fetch_desco, user["username"], user["password"], "meter")
@@ -270,7 +283,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def send_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
     db = load_db()
-    changed = False
+    now = datetime.now(DHAKA_TZ)
+    today_str = now.strftime("%Y-%m-%d")
+    yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    two_days_ago = (now - timedelta(days=2)).strftime("%Y-%m-%d")
 
     for chat_id, user in list(db.items()):
         try:
@@ -279,49 +295,24 @@ async def send_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
                 acc_id = get_val(client.get_accounts()[0], "accountId", "account_id")
                 balance = client.get_balance(acc_id)
                 recharges = client.get_recharge_history(acc_id)
-                monthly = client.get_monthly_consumption(acc_id, year=datetime.now(DHAKA_TZ).year)
-                return balance, recharges, monthly
+                daily = fetch_daily_usage(user["username"], user["password"], acc_id, two_days_ago, today_str)
+                return balance, recharges, daily
 
-            b, recharges, monthly = await asyncio.to_thread(fetch_all)
+            b, recharges, daily = await asyncio.to_thread(fetch_all)
 
             bal = float(get_val(b, "balance", default=0))
-            month_tk = float(get_val(b, "currentMonthConsumedTaka", "current_month_consumption", default=0))
-            reading_time = str(get_val(b, "readingTime", "balanceSnapshotAt", default=datetime.now(DHAKA_TZ).strftime("%Y-%m-%d")))
-            today_str = reading_time[:10]
+            reading_time = str(get_val(b, "readingTime", "balanceSnapshotAt", default=today_str))[:10]
 
-            # Average Tk per kWh from most recent completed month
-            rate_per_unit = None
-            for row in reversed(monthly or []):
-                tk = get_val(row, "consumed_taka", "consumedTaka", default=None)
-                unit = get_val(row, "consumed_unit", "consumedUnit", default=None)
-                if tk and unit and float(unit) > 0:
-                    rate_per_unit = float(tk) / float(unit)
-                    break
-
-            history = user.setdefault("history", {})
-            prev_days = [d for d in sorted(history.keys()) if d < today_str]
-            yesterday_text = "N/A (available tomorrow)"
-
-            if prev_days:
-                prev = history[prev_days[-1]]
-                prev_month_tk = prev.get("month_tk")
-                if prev_month_tk is not None and prev_days[-1][:7] == today_str[:7]:
-                    used_tk = max(0.0, month_tk - float(prev_month_tk))
-                else:
-                    used_tk = max(0.0, float(prev["balance"]) - bal)
-
-                if rate_per_unit:
-                    est_units = used_tk / rate_per_unit
-                    yesterday_text = f"{used_tk:.2f} Tk (~{est_units:.2f} kWh est.)"
-                else:
-                    yesterday_text = f"{used_tk:.2f} Tk"
-
-            history[today_str] = {
-                "balance": bal,
-                "month_tk": month_tk,
-                "recorded_at": reading_time,
-            }
-            changed = True
+            # Find yesterday's entry (or most recent available daily entry)
+            yesterday_text = "N/A"
+            if daily:
+                match = next(
+                    (r for r in daily if str(get_val(r, "date", "usageDate", "readingDate", "day"))[:10] == yesterday_str),
+                    daily[-1],
+                )
+                tk = get_val(match, "consumedTaka", "consumed_taka", "taka", "cost", "amount")
+                unit = get_val(match, "consumedUnit", "consumed_unit", "unit", "kwh", "energy")
+                yesterday_text = f"{tk} Tk ({unit} kWh)"
 
             if recharges:
                 last_r = recharges[0]
@@ -332,7 +323,7 @@ async def send_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
                 last_recharge_text = "N/A"
 
             msg = (
-                f"Date: {today_str}\n"
+                f"Date: {reading_time}\n"
                 f"Balance: {bal:.2f} Tk\n"
                 f"Yesterday usage: {yesterday_text}\n"
                 f"Last recharge date (amount): {last_recharge_text}"
@@ -348,9 +339,6 @@ async def send_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         except Exception as e:
             print(f"[Daily report failed for {chat_id}] {e}")
-
-    if changed:
-        save_db(db)
 
 
 # --- Tiny Web Server Required by Render Free Tier ---
@@ -387,7 +375,6 @@ def main() -> None:
     app.add_handler(conv)
     app.add_handler(CallbackQueryHandler(button_handler))
 
-    # Send daily report every morning at 6:00 AM Bangladesh Time
     app.job_queue.run_daily(
         send_daily_report,
         time=time(hour=6, minute=0, tzinfo=DHAKA_TZ),
