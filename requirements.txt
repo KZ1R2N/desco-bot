@@ -2,3 +2,7 @@ desco>=2.8.0
 python-telegram-bot[job-queue]>=21.0
 python-dotenv>=1.0.0
 tzdata
+2captcha-python>=1.5.0
+PyJWT[crypto]>=2.8.0
+cryptography>=42.0.0
+qrcode[pil]>=7.4.2

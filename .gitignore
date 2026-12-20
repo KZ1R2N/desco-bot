@@ -1,0 +1,36 @@
+# Environment variables & secrets
+.env
+.env.*
+
+# Local user credential & session databases
+users_db.json
+cineplex_users.json
+*.cookies
+*.har
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs
+*.log
