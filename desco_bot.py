@@ -93,12 +93,9 @@ def fetch_daily_usage(username: str, password: str, acc_id, date_from: str, date
     resp.raise_for_status()
     payload = resp.json()
 
-    if isinstance(payload, list):
-        return payload
-    for key in ("items", "data", "dailyUsage", "usage", "records", "content"):
-        if isinstance(payload, dict) and isinstance(payload.get(key), list):
-            return payload[key]
-    return []
+    if isinstance(payload, dict) and isinstance(payload.get("days"), list):
+        return payload["days"]
+    return payload if isinstance(payload, list) else []
 
 
 def fetch_desco(username: str, password: str, action: str):
@@ -251,10 +248,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             month_label = datetime.now(DHAKA_TZ).strftime("%B %Y")
             lines = [f"📊 Daily Usage ({month_label}):"]
             for r in rows:
-                dt = str(get_val(r, "date", "usageDate", "readingDate", "day"))[:10]
-                tk = get_val(r, "consumedTaka", "consumed_taka", "taka", "cost", "amount")
-                unit = get_val(r, "consumedUnit", "consumed_unit", "unit", "kwh", "energy")
-                lines.append(f"• {dt}: {tk} Tk | {unit} kWh")
+                dt = str(r.get("date", "N/A"))[:10]
+                tk = r.get("dailyConsumedTaka")
+                unit = r.get("dailyConsumedUnit")
+                if tk is not None or unit is not None:
+                    tk_str = f"{tk:.2f} Tk" if tk is not None else "N/A"
+                    unit_str = f"{unit:.2f} kWh" if unit is not None else "N/A"
+                    lines.append(f"• {dt}: {tk_str} | {unit_str}")
+                else:
+                    lines.append(f"• {dt}: Reading gap (N/A)")
             text = "\n".join(lines) if len(lines) > 1 else f"No daily usage data found for {month_label}."
 
         elif action == "meter":
@@ -303,16 +305,20 @@ async def send_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
             bal = float(get_val(b, "balance", default=0))
             reading_time = str(get_val(b, "readingTime", "balanceSnapshotAt", default=today_str))[:10]
 
-            # Find yesterday's entry (or most recent available daily entry)
             yesterday_text = "N/A"
             if daily:
                 match = next(
-                    (r for r in daily if str(get_val(r, "date", "usageDate", "readingDate", "day"))[:10] == yesterday_str),
+                    (r for r in daily if str(r.get("date", ""))[:10] == yesterday_str),
                     daily[-1],
                 )
-                tk = get_val(match, "consumedTaka", "consumed_taka", "taka", "cost", "amount")
-                unit = get_val(match, "consumedUnit", "consumed_unit", "unit", "kwh", "energy")
-                yesterday_text = f"{tk} Tk ({unit} kWh)"
+                tk = match.get("dailyConsumedTaka")
+                unit = match.get("dailyConsumedUnit")
+                if tk is not None and unit is not None:
+                    yesterday_text = f"{tk:.2f} Tk ({unit:.2f} kWh)"
+                elif tk is not None:
+                    yesterday_text = f"{tk:.2f} Tk"
+                elif unit is not None:
+                    yesterday_text = f"{unit:.2f} kWh"
 
             if recharges:
                 last_r = recharges[0]
