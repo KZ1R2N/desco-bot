@@ -6,3 +6,4 @@ tzdata
 PyJWT[crypto]>=2.8.0
 cryptography>=42.0.0
 qrcode[pil]>=7.4.2
+curl-cffi

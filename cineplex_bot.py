@@ -2,7 +2,9 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -11,8 +13,8 @@ from pathlib import Path
 
 import jwt
 import qrcode
-import requests
 from cryptography.hazmat.primitives.asymmetric import ec
+from curl_cffi import requests as curl_requests
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -27,6 +29,12 @@ from twocaptcha import TwoCaptcha
 
 load_dotenv()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("cineplex_bot")
+
 BOT_TOKEN = os.environ["CINEPLEX_BOT_TOKEN"]
 TWOCAPTCHA_KEY = os.environ["TWOCAPTCHA_API_KEY"]
 INITIATE_ACTION = os.getenv(
@@ -39,6 +47,7 @@ BASE_WEB = "https://starcineplex.com"
 BASE_API = "https://api.kichole.com"
 DHAKA_TZ = timezone(timedelta(hours=6))
 MAX_SEATS_PER_ORDER = 10
+CAPTCHA_TIMEOUT_SEC = 130
 DB_FILE = Path("cineplex_users.json")
 
 
@@ -55,19 +64,36 @@ def b64url_uint(val: int) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
+def format_http_error(label: str, resp) -> str:
+    body = resp.text or ""
+    if (
+        "cf-error-details" in body
+        or "Attention Required! | Cloudflare" in body
+        or "Sorry, you have been blocked" in body
+    ):
+        ray_match = re.search(
+            r"Cloudflare Ray ID:\s*<strong[^>]*>([^<]+)</strong>", body, re.I
+        )
+        ray = f" (Ray ID: {ray_match.group(1).strip()})" if ray_match else ""
+        return f"{label} ({resp.status_code}): Blocked by Cloudflare WAF{ray}"
+    snippet = re.sub(r"\s+", " ", body).strip()[:300]
+    return f"{label} ({resp.status_code}): {snippet}"
+
+
+def safe_error_text(err: Exception, limit: int = 500) -> str:
+    text = re.sub(r"\s+", " ", str(err)).strip()
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+
 class StarCineplexClient:
     def __init__(self):
-        self.s = requests.Session()
-        self.s.headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Origin": BASE_WEB,
-            "Referer": f"{BASE_WEB}/",
-        })
-        self.solver = TwoCaptcha(TWOCAPTCHA_KEY)
+        # curl_cffi manages matching Chrome TLS, HTTP/2, User-Agent, and sec-ch-ua
+        self.s = curl_requests.Session(impersonate="chrome")
+        self.solver = TwoCaptcha(
+            TWOCAPTCHA_KEY,
+            defaultTimeout=120,
+            pollingInterval=5,
+        )
         self.access_token = None
         self.read_token = None
 
@@ -95,15 +121,13 @@ class StarCineplexClient:
         kwargs = {
             "sitekey": TURNSTILE_SITEKEY,
             "url": page_url,
-            "useragent": self.s.headers["User-Agent"],
         }
         if action:
             kwargs["action"] = action
 
+        logger.info("Requesting 2Captcha Turnstile solve for %s (action=%s)", page_url, action)
         result = self.solver.turnstile(**kwargs)
-
-        if isinstance(result, dict) and result.get("userAgent"):
-            self.s.headers["User-Agent"] = result["userAgent"]
+        logger.info("2Captcha Turnstile solved successfully")
 
         return result["code"]
 
@@ -123,7 +147,7 @@ class StarCineplexClient:
             timeout=15,
         )
         if not r1.ok:
-            raise RuntimeError(f"Token fetch failed ({r1.status_code}): {r1.text}")
+            raise RuntimeError(format_http_error("Token fetch failed", r1))
         self.access_token = r1.json()["accessToken"]
 
         r2 = self.s.post(
@@ -133,11 +157,14 @@ class StarCineplexClient:
             timeout=15,
         )
         if not r2.ok:
-            raise RuntimeError(f"Read-token fetch failed ({r2.status_code}): {r2.text}")
+            raise RuntimeError(format_http_error("Read-token fetch failed", r2))
         self.read_token = r2.json()["token"]
 
     def login(self, email: str, password: str):
-        self.s.get(f"{BASE_WEB}/login", timeout=15)
+        warm = self.s.get(f"{BASE_WEB}/login", timeout=15)
+        if not warm.ok:
+            raise RuntimeError(format_http_error("Login page blocked", warm))
+
         token = self.solve_turnstile(f"{BASE_WEB}/login", action="sign-in")
 
         resp = self.s.post(
@@ -153,11 +180,14 @@ class StarCineplexClient:
                 "Content-Type": "application/json",
                 "Origin": BASE_WEB,
                 "Referer": f"{BASE_WEB}/login",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
             },
             timeout=20,
         )
         if not resp.ok:
-            raise RuntimeError(f"Login failed ({resp.status_code}): {resp.text}")
+            raise RuntimeError(format_http_error("Login failed", resp))
 
         self.refresh_tokens()
 
@@ -165,6 +195,8 @@ class StarCineplexClient:
         h = {
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "Origin": BASE_WEB,
+            "Referer": f"{BASE_WEB}/",
             "X-KC-Read": self.read_token or "",
         }
         if self.access_token:
@@ -182,12 +214,18 @@ class StarCineplexClient:
             headers=self.api_headers(),
             timeout=15,
         )
-        r.raise_for_status()
+        if not r.ok:
+            raise RuntimeError(format_http_error("Movies fetch failed", r))
         return [m for m in r.json() if m.get("isNowShowing")]
 
     def get_venues_map(self) -> dict:
-        r = self.s.get(f"{BASE_API}/catalog/api/venues", headers=self.api_headers(), timeout=15)
-        r.raise_for_status()
+        r = self.s.get(
+            f"{BASE_API}/catalog/api/venues",
+            headers=self.api_headers(),
+            timeout=15,
+        )
+        if not r.ok:
+            raise RuntimeError(format_http_error("Venues fetch failed", r))
         return {v["id"]: v["name"]["en"] for v in r.json()}
 
     def get_shows_for_movie(self, movie_id: str) -> list:
@@ -197,7 +235,8 @@ class StarCineplexClient:
             headers=self.api_headers(),
             timeout=15,
         )
-        r.raise_for_status()
+        if not r.ok:
+            raise RuntimeError(format_http_error("Shows fetch failed", r))
 
         now = datetime.now(DHAKA_TZ)
         today_str = now.strftime("%Y-%m-%d")
@@ -221,7 +260,8 @@ class StarCineplexClient:
             headers=self.api_headers(),
             timeout=15,
         )
-        r.raise_for_status()
+        if not r.ok:
+            raise RuntimeError(format_http_error("Availability fetch failed", r))
         return r.json()
 
     def get_show_details(self, show_id: str) -> dict:
@@ -230,7 +270,8 @@ class StarCineplexClient:
             headers=self.api_headers(),
             timeout=15,
         )
-        r.raise_for_status()
+        if not r.ok:
+            raise RuntimeError(format_http_error("Show details fetch failed", r))
         return r.json()
 
     def lock_and_initiate_banglaqr(
@@ -256,7 +297,7 @@ class StarCineplexClient:
             timeout=20,
         )
         if not lock_resp.ok:
-            raise RuntimeError(f"Lock seats failed ({lock_resp.status_code}): {lock_resp.text}")
+            raise RuntimeError(format_http_error("Lock seats failed", lock_resp))
 
         # 3. Extend lock for checkout
         ext_url = f"{BASE_API}/inventory/api/shows/{show_id}/extend-lock"
@@ -267,7 +308,7 @@ class StarCineplexClient:
             timeout=15,
         )
         if not ext_resp.ok:
-            raise RuntimeError(f"Extend lock failed ({ext_resp.status_code}): {ext_resp.text}")
+            raise RuntimeError(format_http_error("Extend lock failed", ext_resp))
 
         # 4. Initiate Bangla QR payment via Next.js checkout action
         init_url = f"{BASE_API}/ticketing/api/payments/initiate"
@@ -293,13 +334,14 @@ class StarCineplexClient:
             headers={
                 "Accept": "text/x-component",
                 "Content-Type": "text/plain;charset=UTF-8",
+                "Origin": BASE_WEB,
                 "Referer": f"{BASE_WEB}/checkout?lang=en",
                 "next-action": INITIATE_ACTION,
             },
             timeout=20,
         )
         if not chk_resp.ok:
-            raise RuntimeError(f"Checkout failed ({chk_resp.status_code}): {chk_resp.text}")
+            raise RuntimeError(format_http_error("Checkout failed", chk_resp))
 
         init_data = {}
         for line in chk_resp.text.splitlines():
@@ -317,7 +359,7 @@ class StarCineplexClient:
         qr_url = f"{BASE_API}/ticketing/api/payments/banglaqr/{txn_id}"
         qr_resp = self.s.get(qr_url, headers=self.api_headers("GET", qr_url), timeout=15)
         if not qr_resp.ok:
-            raise RuntimeError(f"QR fetch failed ({qr_resp.status_code}): {qr_resp.text}")
+            raise RuntimeError(format_http_error("QR fetch failed", qr_resp))
         qr_data = qr_resp.json()
 
         return {
@@ -455,10 +497,23 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if not client.access_token:
             await msg.edit_text("🔐 Logging into Star Cineplex (solving Turnstile via 2Captcha)...")
-            await asyncio.to_thread(client.login, user["email"], user["password"])
+            await asyncio.wait_for(
+                asyncio.to_thread(client.login, user["email"], user["password"]),
+                timeout=CAPTCHA_TIMEOUT_SEC,
+            )
         await show_movies_menu(chat_id, msg)
+    except asyncio.TimeoutError:
+        logger.error("Login/2Captcha timed out for chat_id=%s", chat_id)
+        CLIENTS.pop(chat_id, None)
+        await msg.edit_text(
+            "⏳ 2Captcha timed out after 130s. Please send /start to try again."
+        )
     except Exception as e:
-        await msg.edit_text(f"❌ Error: {e}\n\nSend /logout to reset credentials or /start to retry.")
+        logger.exception("Error in start_cmd for chat_id=%s", chat_id)
+        CLIENTS.pop(chat_id, None)
+        await msg.edit_text(
+            f"❌ Error: {safe_error_text(e)}\n\nSend /logout to reset credentials or /start to retry."
+        )
 
 
 async def logout_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -525,7 +580,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             state["chosen_date"] = chosen_date
             state["venues"] = venues
 
-            # Count shows per venue for the selected date
             venue_counts = defaultdict(int)
             for sh in date_shows:
                 venue_counts[sh["venueId"]] += 1
@@ -589,7 +643,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     except Exception as e:
-        await q.edit_message_text(f"❌ Error: {e}")
+        logger.exception("Callback error for chat_id=%s data=%s", chat_id, data)
+        await q.edit_message_text(f"❌ Error: {safe_error_text(e)}")
 
 
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -634,17 +689,26 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         client = get_client(chat_id)
         try:
-            await asyncio.to_thread(client.login, email, password)
-        except Exception as e:
+            await asyncio.wait_for(
+                asyncio.to_thread(client.login, email, password),
+                timeout=CAPTCHA_TIMEOUT_SEC,
+            )
+            db = load_db()
+            db[chat_id] = {"email": email, "password": password, "phone": phone}
+            save_db(db)
+            await show_movies_menu(chat_id, status_msg)
+        except asyncio.TimeoutError:
+            logger.error("Login/2Captcha timed out for chat_id=%s", chat_id)
             CLIENTS.pop(chat_id, None)
-            await status_msg.edit_text(f"❌ Login failed: {e}\n\nSend /start to try again.")
-            return
-
-        db = load_db()
-        db[chat_id] = {"email": email, "password": password, "phone": phone}
-        save_db(db)
-
-        await show_movies_menu(chat_id, status_msg)
+            await status_msg.edit_text(
+                "⏳ 2Captcha timed out after 130s. Send /start to try again."
+            )
+        except Exception as e:
+            logger.exception("Login failed for chat_id=%s", chat_id)
+            CLIENTS.pop(chat_id, None)
+            await status_msg.edit_text(
+                f"❌ Login failed: {safe_error_text(e)}\n\nSend /start to try again."
+            )
         return
 
     # --- Seat Quantity Input Step ---
@@ -689,8 +753,15 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🔐 Solving Turnstile via 2Captcha & locking seats..."
             )
 
-            payment = await asyncio.to_thread(
-                client.lock_and_initiate_banglaqr, show_id, seat_ids, total_paisa, user["phone"]
+            payment = await asyncio.wait_for(
+                asyncio.to_thread(
+                    client.lock_and_initiate_banglaqr,
+                    show_id,
+                    seat_ids,
+                    total_paisa,
+                    user["phone"],
+                ),
+                timeout=CAPTCHA_TIMEOUT_SEC,
             )
 
             caption = (
@@ -708,8 +779,18 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await status_msg.edit_text(caption)
 
+        except asyncio.TimeoutError:
+            logger.error("Seat-lock/2Captcha timed out for chat_id=%s", chat_id)
+            await status_msg.edit_text(
+                "⏳ 2Captcha timed out after 130s while locking seats. Please try again."
+            )
         except Exception as e:
-            await status_msg.edit_text(f"❌ Error: {e}")
+            logger.exception("Seat booking failed for chat_id=%s", chat_id)
+            await status_msg.edit_text(f"❌ Error: {safe_error_text(e)}")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.exception("Unhandled Telegram handler exception", exc_info=context.error)
 
 
 def main():
@@ -718,6 +799,7 @@ def main():
     app.add_handler(CommandHandler("logout", logout_cmd))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
+    app.add_error_handler(on_error)
     print("Star Cineplex Bot is running...")
     app.run_polling()
 
